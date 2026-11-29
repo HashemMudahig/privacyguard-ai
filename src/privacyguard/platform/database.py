@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Final
 
 from sqlalchemy import create_engine, event
@@ -8,16 +9,67 @@ from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from ..config import PROJECT_ROOT
 from .models import Base
 
 RUNTIME_DATABASE_URL_ENV: Final = "PRIVACYGUARD_DATABASE_URL"
 MIGRATION_DATABASE_URL_ENV: Final = "PRIVACYGUARD_MIGRATION_DATABASE_URL"
 ALLOW_SQLITE_ENV: Final = "PRIVACYGUARD_ALLOW_SQLITE"
+DISABLE_DOTENV_ENV: Final = "PRIVACYGUARD_DISABLE_DOTENV"
 PLATFORM_DATABASE_NAME: Final = "privacyguard_platform"
 
 
 def _is_true(value: str | None) -> bool:
     return value is not None and value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _parse_dotenv_value(raw_value: str) -> str:
+    value = raw_value.strip()
+    if not value:
+        return ""
+    quote = value[0]
+    if quote in {'"', "'"}:
+        chars: list[str] = []
+        escaped = False
+        for ch in value[1:]:
+            if quote == '"' and escaped:
+                chars.append(ch)
+                escaped = False
+                continue
+            if quote == '"' and ch == "\\":
+                escaped = True
+                continue
+            if ch == quote:
+                return "".join(chars)
+            chars.append(ch)
+        return value[1:]
+    for idx, ch in enumerate(value):
+        if ch == "#" and (idx == 0 or value[idx - 1].isspace()):
+            return value[:idx].rstrip()
+    return value
+
+
+def load_local_env(env_path: Path | None = None) -> bool:
+    """Load key=value pairs from a local .env file without overriding real env vars."""
+    if _is_true(os.getenv(DISABLE_DOTENV_ENV)):
+        return False
+    target = env_path if env_path is not None else PROJECT_ROOT / ".env"
+    if not target.is_file():
+        return False
+    for raw_line in target.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].lstrip()
+        if "=" not in line:
+            continue
+        key, raw_value = line.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        os.environ.setdefault(key, _parse_dotenv_value(raw_value))
+    return True
 
 
 def validate_database_url(url: str, *, allow_sqlite: bool = False) -> str:

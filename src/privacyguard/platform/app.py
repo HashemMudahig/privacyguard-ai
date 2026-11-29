@@ -9,7 +9,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .database import PlatformDatabase, init_test_schema, resolve_database_url
+from .database import PlatformDatabase, init_test_schema, load_local_env, resolve_database_url
 from .repository import AuditRequestRepository, AuditRunRepository, WorkspaceRepository
 from .schemas import (
     AuditRequestCreate,
@@ -29,6 +29,8 @@ def create_app(
     *,
     create_test_schema: bool | None = None,
 ) -> FastAPI:
+    if database_url is None:
+        load_local_env()
     resolved_url = resolve_database_url(database_url)
     platform_db = PlatformDatabase(resolved_url)
 

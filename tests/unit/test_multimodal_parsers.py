@@ -8,7 +8,13 @@ import pytest
 
 from privacyguard.evidence.errors import EvidenceParseError
 from privacyguard.evidence.models import EvidenceFormat, EvidenceManifestEntry, ObservedState
-from privacyguard.evidence.ocr import OcrLine, OcrResult, OcrUnavailableError, OcrWord
+from privacyguard.evidence.ocr import (
+    OcrLine,
+    OcrResult,
+    OcrUnavailableError,
+    OcrWord,
+    WindowsOcrEngine,
+)
 from privacyguard.evidence.parsers.image import ImageEvidenceParser
 from privacyguard.evidence.multimodal import extract_observation_timestamp
 from privacyguard.evidence.parsers.pdf import PdfEvidenceParser
@@ -177,3 +183,32 @@ def test_png_duplicate_resource_rows_are_merged(project_tmp_path: Path) -> None:
     search = [item for item in outcome.observations if item.resource_id == "search_428"]
     assert len(search) == 1
     assert search[0].emails == ("g.silva76@gmail.com",)
+
+
+def test_png_parser_surfaces_ocr_extraction_failure_on_nonzero_exit(
+    project_tmp_path: Path, monkeypatch
+) -> None:
+    import subprocess
+    from types import SimpleNamespace
+
+    image_path = project_tmp_path / "ocr_fail.png"
+    make_png(image_path)
+    engine = WindowsOcrEngine()
+    monkeypatch.setattr(engine, "available", lambda: True)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=1,
+            stdout="",
+            stderr="WinRT StorageFile blocked",
+        ),
+    )
+
+    outcome = ImageEvidenceParser(engine).parse(
+        make_entry(image_path, EvidenceFormat.PNG, "support_platform"),
+        project_tmp_path,
+    )
+    assert outcome.recognized is False
+    assert any("OCR extraction failed" in warning for warning in outcome.warnings)
+    assert not any("OCR returned no readable text" in warning for warning in outcome.warnings)

@@ -12,10 +12,15 @@ import uuid
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import inspect, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError, ProgrammingError
 
 from privacyguard.platform.app import create_app
-from privacyguard.platform.database import PlatformDatabase, validate_database_url
+from privacyguard.platform.database import (
+    PlatformDatabase,
+    load_local_env,
+    validate_database_url,
+)
 from privacyguard.platform.models import AuditRequest, AuditRun, Workspace
 from privacyguard.platform.service import AuditOutcome
 
@@ -35,14 +40,34 @@ class SyntheticAuditRunner:
         )
 
 
+class IncompleteAuditRunner:
+    def run(self, audit_request) -> AuditOutcome:
+        return AuditOutcome(
+            status="INCOMPLETE",
+            step_count=1,
+            evidence_ids=(),
+        )
+
+
 @pytest.fixture(scope="module")
 def postgres_url() -> str:
-    url = os.getenv("PRIVACYGUARD_TEST_DATABASE_URL")
+    load_local_env()
+    url = os.getenv("PRIVACYGUARD_TEST_DATABASE_URL") or os.getenv(
+        "PRIVACYGUARD_DATABASE_URL"
+    )
     if not url:
         pytest.fail(
-            "PRIVACYGUARD_TEST_DATABASE_URL is required when live tests are enabled"
+            "PRIVACYGUARD_TEST_DATABASE_URL or PRIVACYGUARD_DATABASE_URL is required "
+            "when live tests are enabled"
         )
-    return validate_database_url(url)
+    validate_database_url(url)
+    parsed = make_url(url)
+    assert parsed.drivername.startswith("postgresql")
+    assert parsed.host == "127.0.0.1"
+    assert parsed.port == 5432
+    assert parsed.database == "privacyguard_platform"
+    assert parsed.username == "privacyguard_app"
+    return url
 
 
 @pytest.fixture()
@@ -150,3 +175,76 @@ def test_postgresql_api_persistence_constraints_and_relationships(
             session.close()
     finally:
         database.dispose()
+
+
+def test_postgresql_health_and_runtime_role_ddl_restriction(
+    postgres_url: str,
+) -> None:
+    app = create_app(postgres_url, audit_runner=SyntheticAuditRunner())
+    with TestClient(app) as client:
+        live = client.get("/health/live")
+        assert live.status_code == 200
+        assert live.json() == {"status": "ok"}
+
+        ready = client.get("/health/ready")
+        assert ready.status_code == 200
+        assert ready.json() == {"status": "ready"}
+
+    database = PlatformDatabase(postgres_url)
+    try:
+        with database.engine.connect() as connection:
+            assert connection.execute(text("SELECT current_user")).scalar_one() == "privacyguard_app"
+            table_name = f"pg_it_forbidden_{uuid.uuid4().hex}"
+            with pytest.raises(ProgrammingError):
+                connection.execute(text(f"CREATE TABLE {table_name} (id INT)"))
+            connection.rollback()
+    finally:
+        database.dispose()
+
+
+def test_postgresql_duplicate_request_conflict_and_status_distinction(
+    postgres_url: str,
+    synthetic_workspace: str,
+) -> None:
+    incomplete_app = create_app(postgres_url, audit_runner=IncompleteAuditRunner())
+    with TestClient(incomplete_app) as client:
+        assert (
+            client.post(
+                "/api/v1/workspaces",
+                json={"id": synthetic_workspace, "name": "Status distinction"},
+            ).status_code
+            == 201
+        )
+        req_payload = {
+            "request_id": "REQ-PG-STATUS",
+            "email": "synthetic@example.invalid",
+            "audit_at": "2026-03-10T00:00:00Z",
+            "request_text": "Synthetic status distinction request",
+        }
+        req_res = client.post(
+            f"/api/v1/audit-requests?workspace_id={synthetic_workspace}",
+            json=req_payload,
+        )
+        assert req_res.status_code == 201
+        req_id = req_res.json()["id"]
+
+        dup_res = client.post(
+            f"/api/v1/audit-requests?workspace_id={synthetic_workspace}",
+            json=req_payload,
+        )
+        assert dup_res.status_code == 409
+
+        incomplete_run = client.post(f"/api/v1/audit-requests/{req_id}/runs")
+        assert incomplete_run.status_code == 201
+        assert incomplete_run.json()["status"] == "COMPLETED"
+        assert incomplete_run.json()["verification_status"] == "INCOMPLETE"
+
+    failing_app = create_app(postgres_url)
+    with TestClient(failing_app) as failing_client:
+        fail_res = failing_client.post(f"/api/v1/audit-requests/{req_id}/runs")
+        assert fail_res.status_code == 500
+        runs = failing_client.get(f"/api/v1/audit-runs?audit_request_id={req_id}")
+        assert runs.status_code == 200
+        statuses = {(r["status"], r["verification_status"]) for r in runs.json()}
+        assert ("COMPLETED", "INCOMPLETE") in statuses
+        assert ("FAILED", None) in statuses

@@ -26,11 +26,13 @@ if config.config_file_name is not None:
 from privacyguard.platform.models import Base
 from privacyguard.platform.database import (
     PLATFORM_DATABASE_NAME,
+    load_local_env,
     resolve_database_url,
     sanitized_database_identity,
 )
 
 target_metadata = Base.metadata
+load_local_env()
 database_url = resolve_database_url(for_migrations=True)
 print(f"Alembic configured target: {sanitized_database_identity(database_url)}")
 
@@ -77,6 +79,9 @@ def run_migrations_online() -> None:
             actual_database = connection.execute(
                 text("SELECT current_database()")
             ).scalar_one()
+            # End SQLAlchemy 2.x autobegin from the read-only pre-check so
+            # context.begin_transaction() owns and commits the migration tx.
+            connection.rollback()
             if actual_database != PLATFORM_DATABASE_NAME:
                 raise RuntimeError(
                     "Refusing migration: connected PostgreSQL database is not "

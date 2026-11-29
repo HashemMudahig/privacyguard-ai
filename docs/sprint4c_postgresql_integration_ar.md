@@ -423,3 +423,60 @@ $env:PRIVACYGUARD_DATABASE_URL = "postgresql+psycopg://privacyguard_platform_run
 6. تشغيل اختبارات PostgreSQL الاختيارية وتسجيل نتائجها الحقيقية.
 7. بعد نجاح ذلك فقط يمكن وصف تكامل PostgreSQL بأنه متحقق حياً والانتقال إلى
    تحسينات 4D مثل التزامن والمراقبة والمصادقة.
+
+## 19. التسليم التقني للمرحلة الفرعية Sprint 4C.1 (التحقق الحي وإصلاح الترحيل)
+
+تم تنفيذ حزمة **Sprint 4C.1** للانتقال من التهيئة النظرية إلى التحقق الحي الآمن على
+PostgreSQL 18 المحلي دون المساس بأي بيانات حساسة أو قواعد أخرى:
+
+1. **تحميل `.env` المحلي وإعداد الاعتمادات (`load_local_env` و`scripts/configure_local_env.py`):**
+   - أضيفت الدالة الصريحة `load_local_env(env_path: Path | None = None)` في
+     `src/privacyguard/platform/database.py` بالاعتماد على المكتبة القياسية فقط
+     (`os.environ.setdefault` بحيث تبقى متغيرات البيئة الحقيقية ذات أولوية، مع دعم
+     الاقتباسات والتعليقات `#` واحترام `PRIVACYGUARD_DISABLE_DOTENV=1`).
+   - تُستدعى `load_local_env()` في `create_app()` عند غياب `database_url` وفي
+     `alembic/env.py` قبل `resolve_database_url(for_migrations=True)`، مع إبقاء
+     `resolve_database_url()` نقية لضمان حتمية اختبارات الوحدة.
+   - أُنشئت الأداة التفاعلية `scripts/configure_local_env.py` باستخدام
+     `getpass.getpass()` و`urllib.parse.quote_plus()` لترميز المحارف الخاصة بأمان
+     وكتابة `PRIVACYGUARD_DATABASE_URL` (`privacyguard_app`) و
+     `PRIVACYGUARD_MIGRATION_DATABASE_URL` (`privacyguard_migrator`) على
+     `127.0.0.1:5432/privacyguard_platform` في ملف `.env` المستثنى من Git، مع
+     طباعة الهويات المنقّحة (`sanitized_database_identity`) فقط.
+   - حُدّث `.env.example` ليعكس أسماء الأدوار الحية `privacyguard_app` و
+     `privacyguard_migrator` مع الحفاظ على أسطر `SMARTSHOP_*` دون تغيير.
+
+2. **إصلاح حفظ ترحيل Alembic (`alembic/env.py`):**
+   - تبيّن أن استدعاء `connection.execute(text("SELECT current_database()"))` في
+     SQLAlchemy 2.x يبدأ معاملة خارجية ضمنية (`autobegin`)، ما يجعل
+     `context.begin_transaction()` يعمل ككتلة داخلية ولا يثبّت التغييرات عند إغلاق
+     الاتصال.
+   - أُضيف `connection.rollback()` مباشرة بعد فحص `SELECT current_database()` في
+     `run_migrations_online()` قبل `context.configure(...)` و
+     `context.begin_transaction()`، مع إضافة اختبارات انحدار في
+     `tests/platform/test_platform_database.py`.
+
+3. **الترحيل الحي والتحقق التكاملي على `privacyguard_platform`:**
+   - نُفّذ `alembic upgrade head` حياً بدور `privacyguard_migrator` إلى المراجعة
+     `2091eaa64392`، وتم التحقق باستقلال بدور `privacyguard_app` (`BEGIN READ ONLY`)
+     من وجود `alembic_version` والجداول الخمسة (`workspaces`, `audit_requests`,
+     `audit_runs`, `audit_tasks`, `evidence_records`) والقيود والفهارس والصلاحيات.
+   - حُدّثت `tests/platform/test_postgresql_integration.py` لتشمل فحص
+     `/health/live` و`/health/ready`، وتقييد `CREATE TABLE` لدور
+     `privacyguard_app`، وتعارض `uq_workspace_request` (`409`)، والتمييز بين
+     `status` التقني و`verification_status`، ونجحت جميعها (`4 passed`) مع تنظيف
+     كامل للبيانات الاصطناعية (`pg-it-*`).
+
+4. **تشخيص WinRT OCR وتحصين `windows_ocr.ps1`:**
+   - تبيّن أن فشل اختبارات PNG OCR الـ13 داخل بيئة العزل (sandbox) ناتج عن حظر
+     استدعاءات WinRT (`StorageFile` / `OcrEngine`) داخل العزل، بينما تنجح الاختبارات
+     كاملة (`48 passed`) عند التشغيل خارج العزل.
+   - حُصّن `src/privacyguard/evidence/ocr/windows_ocr.ps1` بـ
+     `$ErrorActionPreference = 'Stop'` وكتلة `try/catch` وفحوصات `$null` وإرجاع
+     رمز خروج غير صفري عند الفشل لكي يبلّغ `ImageEvidenceParser` عن
+     `"OCR extraction failed"` بدلاً من `"OCR returned no readable text"`.
+
+5. **القيود المتبقية:**
+   - لا توجد أي أسرار أو كلمات مرور في الملفات المتتبعة، ولم يجرِ أي تعديل على
+     SmartShop أو `privacyguard_platform.db`.
+   - تشغيل اختبارات WinRT OCR الحقيقية يتطلب بيئة Windows غير مقيدة بصلاحيات العزل.
