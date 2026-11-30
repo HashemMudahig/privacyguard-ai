@@ -5,11 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 
 from ..activity.index import ActivityIndex
+from ..context.models import AuditContext
 from ..context.service import AuditContextService
 from ..decision.engine import AuditDecisionEngine
 from ..decision.models import AuditResult
 from ..evaluation.metrics import EvaluationReport, evaluate_results
 from ..evidence.manifest import load_evidence_manifest
+from ..models import DeletionRequest
 from ..output.validator import ValidationReport, validate_output_file
 from ..output.writer import write_output
 from ..planning.planner import StepPlanner
@@ -40,6 +42,16 @@ class AuditPipeline:
     def audit_case(self, case_id: str) -> AuditResult:
         context = self.context_service.build_context(case_id)
         return self.decision_engine.audit(context)
+
+    def audit_case_with_context(self, case_id: str) -> tuple[AuditContext, AuditResult]:
+        """Audit a known dataset case and return both context and result."""
+        context = self.context_service.build_context(case_id)
+        return context, self.decision_engine.audit(context)
+
+    def audit_request(self, request: DeletionRequest) -> tuple[AuditContext, AuditResult]:
+        """Audit an ad-hoc DeletionRequest and return both context and result."""
+        context = self.context_service.build_context_for_request(request)
+        return context, self.decision_engine.audit(context)
 
     def audit_requests(self, choice: str) -> tuple[AuditResult, ...]:
         case_ids = self.case_ids(choice)

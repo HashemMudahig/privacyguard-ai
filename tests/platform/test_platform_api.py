@@ -1,3 +1,5 @@
+import logging
+
 from fastapi.testclient import TestClient
 
 from privacyguard.platform.app import create_app
@@ -13,6 +15,11 @@ class SyntheticAuditRunner:
             evidence_ids=("synthetic-evidence-1",),
             summary="synthetic test outcome",
         )
+
+
+class FailingAuditRunner:
+    def run(self, audit_request) -> AuditOutcome:
+        raise RuntimeError("audit runner is not configured")
 
 
 def _request_payload(request_id: str = "REQ-0001") -> dict[str, str]:
@@ -73,7 +80,7 @@ def test_workspace_and_audit_request_flow() -> None:
 
 
 def test_unconfigured_runner_fails_without_fabricating_verification() -> None:
-    app = create_app("sqlite:///:memory:")
+    app = create_app("sqlite:///:memory:", audit_runner=FailingAuditRunner())
     with TestClient(app) as client:
         client.post("/api/v1/workspaces", json={"id": "w1", "name": "Test"})
         request_body = client.post(
@@ -97,7 +104,7 @@ def test_unconfigured_runner_fails_without_fabricating_verification() -> None:
 
 
 def test_duplicate_identifiers_return_409_and_rollback() -> None:
-    app = create_app("sqlite:///:memory:")
+    app = create_app("sqlite:///:memory:", audit_runner=SyntheticAuditRunner())
     with TestClient(app) as client:
         payload = {"id": "w1", "name": "Original"}
         assert client.post("/api/v1/workspaces", json=payload).status_code == 201
@@ -123,7 +130,9 @@ def test_duplicate_identifiers_return_409_and_rollback() -> None:
 
 
 def test_missing_workspace_returns_404() -> None:
-    with TestClient(create_app("sqlite:///:memory:")) as client:
+    with TestClient(
+        create_app("sqlite:///:memory:", audit_runner=SyntheticAuditRunner())
+    ) as client:
         response = client.post(
             "/api/v1/audit-requests?workspace_id=missing",
             json=_request_payload("REQ-0002"),
@@ -134,10 +143,106 @@ def test_missing_workspace_returns_404() -> None:
 def test_database_connectivity_failure_returns_503() -> None:
     app = create_app(
         "postgresql+psycopg://unavailable@127.0.0.1:1/privacyguard_platform"
-        "?connect_timeout=1"
+        "?connect_timeout=1",
+        audit_runner=SyntheticAuditRunner(),
     )
     with TestClient(app) as client:
         assert client.get("/health/live").status_code == 200
         response = client.get("/health/ready")
         assert response.status_code == 503
         assert response.json() == {"detail": "database unavailable"}
+
+
+def test_trigger_run_logs_exception_without_leaking_sensitive_data(caplog) -> None:
+    app = create_app("sqlite:///:memory:", audit_runner=FailingAuditRunner())
+    with TestClient(app) as client:
+        client.post("/api/v1/workspaces", json={"id": "w1", "name": "Test"})
+        payload = _request_payload("REQ-LOG-500")
+        request_body = client.post(
+            "/api/v1/audit-requests?workspace_id=w1",
+            json=payload,
+        ).json()
+        audit_request_id = request_body["id"]
+
+        with caplog.at_level(logging.ERROR, logger="privacyguard.platform.app"):
+            first = client.post(f"/api/v1/audit-requests/{audit_request_id}/runs")
+            second = client.post(f"/api/v1/audit-requests/{audit_request_id}/runs")
+
+        for response in (first, second):
+            assert response.status_code == 500
+            assert response.json() == {"detail": "audit execution failed"}
+            assert payload["email"] not in response.text
+            assert payload["request_text"] not in response.text
+            assert "sqlite:///:memory:" not in response.text
+
+        assert f"audit_request_id={audit_request_id}" in caplog.text
+        assert "RuntimeError: audit runner is not configured" in caplog.text
+        assert "Traceback" in caplog.text
+        assert payload["email"] not in caplog.text
+        assert payload["request_text"] not in caplog.text
+        assert "sqlite:///:memory:" not in caplog.text
+
+        session = app.state.platform_db.session()
+        try:
+            runs = (
+                session.query(AuditRun)
+                .filter(AuditRun.audit_request_id == audit_request_id)
+                .all()
+            )
+            assert len(runs) == 2
+            assert all(run.status == "FAILED" for run in runs)
+            assert all(run.step_count == 0 for run in runs)
+            assert all(run.verification_status is None for run in runs)
+        finally:
+            session.close()
+
+
+def test_workspace_run_evidence_and_task_read_endpoints_and_validation(tmp_path) -> None:
+    app = create_app("sqlite:///:memory:", audit_runner=SyntheticAuditRunner())
+    with TestClient(app) as client:
+        assert client.post("/api/v1/workspaces", json={"id": "   ", "name": "Bad"}).status_code == 422
+        assert client.post("/api/v1/workspaces", json={"id": "w1", "name": "Workspace 1"}).status_code == 201
+        assert client.post(
+            "/api/v1/audit-requests?workspace_id=w1",
+            json={
+                "request_id": "REQ-BAD-EMAIL",
+                "email": "not-an-email",
+                "audit_at": "2026-03-10T00:00:00Z",
+                "request_text": "Delete my account",
+            },
+        ).status_code == 422
+
+        workspaces = client.get("/api/v1/workspaces?limit=10&offset=0")
+        assert workspaces.status_code == 200
+        assert [w["id"] for w in workspaces.json()] == ["w1"]
+        assert client.get("/api/v1/workspaces/w1").status_code == 200
+        assert client.get("/api/v1/workspaces/missing").status_code == 404
+
+        req = client.post(
+            "/api/v1/audit-requests?workspace_id=w1",
+            json=_request_payload("REQ-READ-1"),
+        ).json()
+        run = client.post(f"/api/v1/audit-requests/{req['id']}/runs").json()
+        assert run["status"] == "COMPLETED"
+
+        runs = client.get("/api/v1/audit-runs?status=COMPLETED&limit=10&offset=0")
+        assert runs.status_code == 200
+        assert len(runs.json()) == 1
+
+        ev = client.get(f"/api/v1/audit-runs/{run['id']}/evidence")
+        assert ev.status_code == 200
+        assert len(ev.json()) == 1
+
+        tasks = client.get(f"/api/v1/audit-runs/{run['id']}/tasks")
+        assert tasks.status_code == 200
+        assert len(tasks.json()) == 1
+        assert tasks.json()[0]["status"] == "COMPLETED"
+
+        assert client.get("/api/v1/audit-runs/missing/evidence").status_code == 404
+        assert client.get("/api/v1/audit-runs/missing/tasks").status_code == 404
+
+    broken_app = create_app("sqlite:///:memory:", dataset_dir=tmp_path / "missing_dataset")
+    with TestClient(broken_app) as broken_client:
+        ready = broken_client.get("/health/ready")
+        assert ready.status_code == 503
+        assert ready.json() == {"detail": "audit engine unavailable"}
