@@ -49,6 +49,11 @@ class IncompleteAuditRunner:
         )
 
 
+class FailingAuditRunner:
+    def run(self, audit_request) -> AuditOutcome:
+        raise RuntimeError("controlled integration failure")
+
+
 @pytest.fixture(scope="module")
 def postgres_url() -> str:
     load_local_env()
@@ -93,7 +98,7 @@ def test_postgresql_connection_and_alembic_schema(postgres_url: str) -> None:
             ).scalar_one() == "privacyguard_platform"
             assert connection.execute(
                 text("SELECT version_num FROM alembic_version")
-            ).scalar_one() == "2091eaa64392"
+            ).scalar_one() == "3a7c9e1d4b20"
             assert set(inspect(connection).get_table_names()).issuperset(
                 {
                     "workspaces",
@@ -239,12 +244,139 @@ def test_postgresql_duplicate_request_conflict_and_status_distinction(
         assert incomplete_run.json()["status"] == "COMPLETED"
         assert incomplete_run.json()["verification_status"] == "INCOMPLETE"
 
-    failing_app = create_app(postgres_url)
+    failing_app = create_app(postgres_url, audit_runner=FailingAuditRunner())
     with TestClient(failing_app) as failing_client:
         fail_res = failing_client.post(f"/api/v1/audit-requests/{req_id}/runs")
         assert fail_res.status_code == 500
+        assert fail_res.json() == {"detail": "audit execution failed"}
         runs = failing_client.get(f"/api/v1/audit-runs?audit_request_id={req_id}")
         assert runs.status_code == 200
-        statuses = {(r["status"], r["verification_status"]) for r in runs.json()}
+        run_list = runs.json()
+        statuses = {(r["status"], r["verification_status"]) for r in run_list}
         assert ("COMPLETED", "INCOMPLETE") in statuses
         assert ("FAILED", None) in statuses
+        failed_run = next(r for r in run_list if r["status"] == "FAILED")
+        assert failed_run["step_count"] == 0
+        assert failed_run["verification_status"] is None
+        assert failed_run["error_message"] == "RuntimeError: controlled integration failure"
+        assert "synthetic@example.invalid" not in (failed_run["error_message"] or "")
+        assert "://" not in (failed_run["error_message"] or "")
+        assert failing_client.get(f"/api/v1/audit-runs/{failed_run['id']}/evidence").json() == []
+        assert failing_client.get(f"/api/v1/audit-requests/{req_id}").status_code == 200
+
+
+@pytest.fixture()
+def synthetic_dataset(tmp_path):
+    (tmp_path / "evidence").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "user_identities.csv").write_text(
+        "user_id,name,email,phone,email_hash,updated_at\n"
+        "user_syn_1,Synthetic User,syn-user@example.invalid,+1 555 010 0001,"
+        "0000000000000000000000000000000000000000000000000000000000000001,"
+        "2026-01-01T00:00:00Z\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "user_audit_log.csv").write_text(
+        "audit_id,user_id,event_time,field_name,old_value,new_value\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "sample_deletion_requests.csv").write_text(
+        "case_id,email,requested_at,reported_status,reported_at,audit_at,request_text\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "deletion_requests.csv").write_text(
+        "case_id,email,requested_at,reported_status,reported_at,audit_at,request_text\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "system_activity.csv").write_text(
+        "activity_id,event_time,event_type,source_system,target_system,resource_id,reported_result,details\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "evidence_files.csv").write_text(
+        "file_id,file_path,origin,captured_at\n"
+        "ev_syn_1,evidence/customer_profiles.json,customer_profiles,2026-03-10T00:00:00Z\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "deletion_rules.csv").write_text(
+        "rule_id,data_category,condition,required_action\n"
+        "rule_01,USER_PROFILE,Always,DELETE\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "evidence" / "customer_profiles.json").write_text(
+        '{\n'
+        '  "captured_at": "2026-03-10T00:00:00Z",\n'
+        '  "source": "account_service",\n'
+        '  "collection": "customer_profiles",\n'
+        '  "records": [\n'
+        '    {\n'
+        '      "resource_id": "profile_syn_1",\n'
+        '      "user_id": "user_syn_1",\n'
+        '      "email": "syn-user@example.invalid",\n'
+        '      "status": "PRESENT",\n'
+        '      "observed_at": "2026-03-09T12:00:00Z"\n'
+        '    }\n'
+        '  ]\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    return tmp_path
+
+
+def test_postgresql_new_read_endpoints_and_real_engine_e2e(
+    postgres_url: str,
+    synthetic_workspace: str,
+    synthetic_dataset,
+) -> None:
+    app = create_app(postgres_url, dataset_dir=synthetic_dataset)
+    with TestClient(app) as client:
+        assert client.post(
+            "/api/v1/workspaces",
+            json={"id": synthetic_workspace, "name": "Real Engine PG E2E"},
+        ).status_code == 201
+
+        ws_list = client.get("/api/v1/workspaces?limit=50&offset=0")
+        assert ws_list.status_code == 200
+        assert any(w["id"] == synthetic_workspace for w in ws_list.json())
+        assert client.get(f"/api/v1/workspaces/{synthetic_workspace}").status_code == 200
+
+        req_res = client.post(
+            f"/api/v1/audit-requests?workspace_id={synthetic_workspace}",
+            json={
+                "request_id": "REQ-SYN-PG-E2E",
+                "email": "syn-user@example.invalid",
+                "audit_at": "2026-03-10T00:00:00Z",
+                "request_text": "Please delete all my personal data.",
+            },
+        )
+        assert req_res.status_code == 201
+        req_id = req_res.json()["id"]
+
+        run_res = client.post(f"/api/v1/audit-requests/{req_id}/runs")
+        assert run_res.status_code == 201
+        run_data = run_res.json()
+        run_id = run_data["id"]
+        assert run_data["status"] == "COMPLETED"
+        assert run_data["verification_status"] in {"COMPLETE", "INCOMPLETE", "NOT_APPLICABLE"}
+
+    restarted_app = create_app(postgres_url, dataset_dir=synthetic_dataset)
+    with TestClient(restarted_app) as restarted_client:
+        fetched_run = restarted_client.get(f"/api/v1/audit-runs/{run_id}")
+        assert fetched_run.status_code == 200
+        assert fetched_run.json()["id"] == run_id
+
+        ev_res = restarted_client.get(f"/api/v1/audit-runs/{run_id}/evidence")
+        assert ev_res.status_code == 200
+        evidence = ev_res.json()
+        assert len(evidence) >= 1
+        assert all(item["evidence_id"] for item in evidence)
+        assert all(item["evidence_type"] for item in evidence)
+        assert all(item["location"] for item in evidence)
+        assert all(item["confidence"] is not None for item in evidence)
+        assert all(item["is_direct"] is not None for item in evidence)
+        assert all(item["provenance"] is not None for item in evidence)
+
+        tasks_res = restarted_client.get(f"/api/v1/audit-runs/{run_id}/tasks")
+        assert tasks_res.status_code == 200
+        tasks = tasks_res.json()
+        assert len(tasks) >= 2
+        assert any(t["task_type"] == "audit_execution" and t["status"] == "COMPLETED" for t in tasks)
+        assert any(t["step_no"] is not None and t["status"] == "PENDING" for t in tasks)
