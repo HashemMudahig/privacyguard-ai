@@ -105,6 +105,10 @@ class AuditContextService:
             raise AuditContextError(f"Unknown case_id: {case_id}")
         return self._build_for_request(request)
 
+    def build_context_for_request(self, request: DeletionRequest) -> AuditContext:
+        """Build an audit context for an ad-hoc DeletionRequest."""
+        return self._build_for_request(request)
+
     def _build_for_request(self, request: DeletionRequest) -> AuditContext:
         resolution = self.resolver.resolve_email(request.email)
         identity = resolution.identity

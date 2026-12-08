@@ -162,7 +162,7 @@ def test_alembic_upgrade_persists_schema_and_tables(tmp_path, monkeypatch) -> No
         }
         with verify_engine.connect() as conn:
             version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert version == "2091eaa64392"
+            assert version == "3a7c9e1d4b20"
     finally:
         verify_engine.dispose()
 
