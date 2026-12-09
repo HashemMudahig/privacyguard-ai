@@ -9,7 +9,7 @@ from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from ..config import PROJECT_ROOT
+from ..config import REPO_ROOT
 from .models import Base
 
 RUNTIME_DATABASE_URL_ENV: Final = "PRIVACYGUARD_DATABASE_URL"
@@ -53,7 +53,7 @@ def load_local_env(env_path: Path | None = None) -> bool:
     """Load key=value pairs from a local .env file without overriding real env vars."""
     if _is_true(os.getenv(DISABLE_DOTENV_ENV)):
         return False
-    target = env_path if env_path is not None else PROJECT_ROOT / ".env"
+    target = env_path if env_path is not None else REPO_ROOT / ".env"
     if not target.is_file():
         return False
     for raw_line in target.read_text(encoding="utf-8").splitlines():

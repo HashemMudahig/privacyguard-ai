@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import quote_plus
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = PROJECT_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
@@ -61,7 +62,7 @@ def upsert_env_values(env_path: Path, updates: dict[str, str]) -> None:
 
 
 def main(env_path: Path | None = None) -> int:
-    target_path = env_path if env_path is not None else PROJECT_ROOT / ".env"
+    target_path = env_path if env_path is not None else REPO_ROOT / ".env"
     app_password = getpass.getpass(f"Password for {RUNTIME_ROLE}: ")
     migrator_password = getpass.getpass(f"Password for {MIGRATION_ROLE}: ")
 

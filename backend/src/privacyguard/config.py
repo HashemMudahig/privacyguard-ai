@@ -20,8 +20,9 @@ ENV_DATASET_DIR = "PG_DATASET_DIR"
 ENV_REPORTS_DIR = "PG_REPORTS_DIR"
 
 PROJECT_ROOT: Path = Path(__file__).resolve().parents[2]
+REPO_ROOT: Path = Path(__file__).resolve().parents[3]
 DEFAULT_DATASET_DIR: Path = (
-    PROJECT_ROOT.parent / "hackerrank-orchestrate-october26" / "dataset"
+    REPO_ROOT.parent / "hackerrank-orchestrate-october26" / "dataset"
 )
 DEFAULT_REPORTS_DIR: Path = PROJECT_ROOT / "reports"
 
